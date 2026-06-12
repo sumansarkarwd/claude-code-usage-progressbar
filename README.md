@@ -97,7 +97,7 @@ cp -R ClaudeUsageBar.app /Applications/
 | **Refresh**         | Force an immediate update (also auto every 5 min).       |
 | **Quit**            | Exit the app.                                            |
 
-Colors: green <50%, yellow <75%, orange <90%, red ≥90%.
+Colors: green <50%, yellow <70%, orange <90%, red ≥90%.
 
 Updates happen on launch, **every 5 minutes**, when you open the dropdown, and on
 the Refresh button.
