@@ -3,11 +3,12 @@
 A tiny native **macOS menu-bar app** that shows your real Claude usage as a
 **ring + percentage** in the top panel. Auto-refreshes every 5 minutes.
 
-```
-  ◴ 23%        ← lives in your menu bar (the current session %)
-```
+<p align="center">
+  <img src="docs/screenshot.png" alt="Claude Usage Bar showing session, weekly, and Sonnet usage percentages" width="420">
+</p>
 
-Click it for the same three percentages Claude Code's `/usage` shows:
+The ring + percentage live in your menu bar; click it for the same three
+percentages Claude Code's `/usage` shows:
 
 - **Current session** (5-hour limit)
 - **Current week (all models)**
