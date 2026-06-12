@@ -64,17 +64,36 @@ OAuth token from the macOS **keychain** (`Claude Code-credentials`). So:
 
 1. Go to the [**Releases**](https://github.com/sumansarkarwd/claude-code-usage-progressbar/releases/latest) page and download `ClaudeUsageBar.zip`.
 2. Unzip it and move `ClaudeUsageBar.app` to **Applications**.
-3. Because it's distributed unsigned, clear the quarantine flag and open it:
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/ClaudeUsageBar.app
-   open /Applications/ClaudeUsageBar.app
-   ```
-   (Or right-click the app → **Open** → **Open** the first time.)
+3. Approve the app the first time (see below) — the ring then appears on the
+   **right-hand side of your macOS menu bar**.
 
-The ring appears on the **right-hand side of your macOS menu bar**.
+#### First launch: approving the app
+
+The app is **not signed by an Apple-verified developer** (it's an open-source
+hobby app, not notarized through Apple's developer program), so macOS Gatekeeper
+blocks it on first launch. You only need to approve it **once**:
+
+1. **Double-click** `ClaudeUsageBar.app` in Applications.
+2. macOS shows a warning that the app can't be opened because it's from an
+   unidentified developer — click **Done** (or **OK**) to dismiss it.
+3. Open **System Settings → Privacy & Security**.
+4. Scroll down to the **Security** section — you'll see
+   *"ClaudeUsageBar.app was blocked…"* — click **Open Anyway**.
+5. In the confirmation popup, click **Open Anyway** again (you may be asked for
+   your password or Touch ID).
+
+That's it — the ring shows up in the menu bar, and future launches open normally.
+
+> **Terminal alternative:** instead of the steps above, you can clear the
+> quarantine flag in one command and open the app directly:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/ClaudeUsageBar.app
+> open /Applications/ClaudeUsageBar.app
+> ```
 
 > The release binary is built for **Apple Silicon (arm64)**. On Intel Macs, build
-> from source (Option B).
+> from source (Option B). Building from source also skips the Gatekeeper warning
+> entirely, since locally built apps aren't quarantined.
 
 ### Option B — Build from source
 
@@ -135,6 +154,10 @@ Single file, no dependencies, built straight with `swiftc`.
 
 ## Troubleshooting
 
+- **"App can't be opened" / unidentified-developer warning** — expected for the
+  downloaded release, since it isn't signed by an Apple-verified developer. Follow
+  [First launch: approving the app](#first-launch-approving-the-app) (System
+  Settings → Privacy & Security → **Open Anyway**). You only need to do it once.
 - **"Not logged in" / "Session expired"** — open Claude Code and sign in (or just
   run it once to refresh the token), then hit **Refresh**.
 - **A row shows "—"** — Anthropic returned no limit for that category (e.g. you
