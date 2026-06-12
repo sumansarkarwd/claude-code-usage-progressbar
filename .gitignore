@@ -1,0 +1,6 @@
+# Build output (distributed via GitHub Releases, not committed)
+ClaudeUsageBar.app/
+*.zip
+
+# macOS
+.DS_Store
