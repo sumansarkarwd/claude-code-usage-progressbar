@@ -14,8 +14,18 @@ percentages Claude Code's `/usage` shows:
 - **Current week (all models)**
 - **Current week (Sonnet only)**
 
-…each with a bar and when it resets. Just percentages — no token counts, no
-budgets, nothing to configure.
+…each with a bar and when it resets.
+
+Below the percentages, a **token breakdown** read from your local Claude Code
+logs (so it needs no extra API calls):
+
+- **Tokens** — input / output / cache write / cache read + total, across three
+  windows: **5h** (current session), **Today**, and **All** time.
+- **By model** — total tokens per model (e.g. `opus-4-8`, `sonnet-4-6`,
+  `haiku-4-5`) for the same windows — handy for spotting where your usage goes
+  and routing cheaper work to smaller models.
+
+Nothing to configure.
 
 ---
 
@@ -93,14 +103,19 @@ cp -R ClaudeUsageBar.app /Applications/
 |---------------------|----------------------------------------------------------|
 | **Menu-bar ring**   | Current session usage (5-hour window). Green → red.      |
 | **Menu-bar number** | Same value as a percentage.                              |
-| **Dropdown**        | All three percentages + reset times.                     |
+| **Dropdown**        | All three percentages + reset times, then the token grid.|
+| **Tokens grid**     | Input/output/cache tokens for 5h / Today / All.          |
+| **By model**        | Total tokens per model for the same windows.             |
 | **Refresh**         | Force an immediate update (also auto every 5 min).       |
 | **Quit**            | Exit the app.                                            |
 
 Colors: green <50%, yellow <70%, orange <90%, red ≥90%.
 
 Updates happen on launch, **every 5 minutes**, when you open the dropdown, and on
-the Refresh button.
+the Refresh button. The percentages come from the `/usage` endpoint; the token
+grid is computed locally from `~/.claude/projects/**/*.jsonl`. If the endpoint
+rate-limits a refresh, the last-known percentages stay visible and the app backs
+off automatically — the token grid keeps working throughout.
 
 ---
 

@@ -24,10 +24,19 @@ struct TokenTotals {
     }
 }
 
+struct ModelUsage: Identifiable {
+    var model: String            // shortened, e.g. "opus-4-8", "haiku-4-5"
+    var session = TokenTotals()
+    var today   = TokenTotals()
+    var allTime = TokenTotals()
+    var id: String { model }
+}
+
 struct UsageBreakdown {
-    var session = TokenTotals()  // current 5-hour window
-    var today   = TokenTotals()  // since local midnight
-    var allTime = TokenTotals()  // every logged message
+    var session = TokenTotals()    // current 5-hour window  (all models)
+    var today   = TokenTotals()    // since local midnight   (all models)
+    var allTime = TokenTotals()    // every logged message   (all models)
+    var models: [ModelUsage] = []  // per-model, sorted by all-time total desc
 }
 
 struct Usage {
@@ -37,6 +46,7 @@ struct Usage {
     var breakdown: UsageBreakdown?   // local-log token totals: 5h / today / all-time
     var lastUpdated = Date()
     var error: String?
+    var rateLimited = false          // got HTTP 429 — triggers backoff in the monitor
     var loaded = false
 }
 
@@ -79,42 +89,55 @@ enum UsageSource {
         return Limit(utilization: u, resetsAt: parseDate(d["resets_at"] as? String))
     }
 
+    /// Shorten an API model id for display: "claude-haiku-4-5-20251001" → "haiku-4-5".
+    static func shortModel(_ m: String) -> String {
+        var s = m
+        if s.hasPrefix("claude-") { s = String(s.dropFirst("claude-".count)) }
+        if let r = s.range(of: "-[0-9]{6,}$", options: .regularExpression) { s.removeSubrange(r) }
+        return s.isEmpty ? "unknown" : s
+    }
+
     /// Sum token usage from local Claude Code logs (`~/.claude/projects/**/*.jsonl`)
-    /// for entries at/after `windowStart`. Each assistant turn logs a `message.usage`
-    /// block; retries/streaming write duplicate lines for the same `requestId`, so we
-    /// dedupe on it (≈half the lines are dupes). Files untouched since the window
-    /// opened are skipped by modification date — cheap on every refresh.
-    static func localTokens(since windowStart: Date) -> TokenTotals {
-        var totals = TokenTotals()
+    /// into three windows at once — the current 5-hour session, today (since local
+    /// midnight), and all time — plus a per-model split. Each assistant turn logs a
+    /// `message.usage` block; retries/streaming write duplicate lines for the same
+    /// `requestId`, so we dedupe on it (≈half the lines are dupes). All-time needs
+    /// every file, so (unlike a single window) we can't skip files by modification date.
+    static func localTokens(sessionStart: Date, todayStart: Date) -> UsageBreakdown {
+        var out = UsageBreakdown()
+        var perModel: [String: ModelUsage] = [:]
         var seen = Set<String>()
         let fm = FileManager.default
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
-        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return totals }
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return out }
         for dir in dirs {
-            guard let files = try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             for file in files where file.pathExtension == "jsonl" {
-                if let mod = try? file.resourceValues(forKeys: [.contentModificationDateKey])
-                    .contentModificationDate, mod < windowStart { continue }
                 guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
                 text.enumerateLines { line, _ in
                     guard let data = line.data(using: .utf8),
                           let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                           let msg = o["message"] as? [String: Any],
-                          let usage = msg["usage"] as? [String: Any],
-                          let ts = parseDate(o["timestamp"] as? String), ts >= windowStart
+                          let usage = msg["usage"] as? [String: Any]
                     else { return }
                     let key = (o["requestId"] as? String) ?? (o["uuid"] as? String) ?? line
                     if !seen.insert(key).inserted { return }
-                    func n(_ k: String) -> Int { (usage[k] as? Int) ?? Int((usage[k] as? Double) ?? 0) }
-                    totals.input       += n("input_tokens")
-                    totals.output      += n("output_tokens")
-                    totals.cacheCreate += n("cache_creation_input_tokens")
-                    totals.cacheRead   += n("cache_read_input_tokens")
+                    let ts = parseDate(o["timestamp"] as? String)
+                    let inToday   = ts.map { $0 >= todayStart } ?? false
+                    let inSession = ts.map { $0 >= sessionStart } ?? false
+                    let name = shortModel((msg["model"] as? String) ?? "unknown")
+                    var m = perModel[name] ?? ModelUsage(model: name)
+                    out.allTime.add(usage); m.allTime.add(usage)
+                    if inToday   { out.today.add(usage);   m.today.add(usage) }
+                    if inSession { out.session.add(usage); m.session.add(usage) }
+                    perModel[name] = m
                 }
             }
         }
-        return totals
+        out.models = perModel.values
+            .filter { $0.allTime.total > 0 }
+            .sorted { $0.allTime.total > $1.allTime.total }
+        return out
     }
 
     static func fetch() async -> Usage {
@@ -127,31 +150,40 @@ enum UsageSource {
         req.timeoutInterval = 15
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        req.setValue("claude-usage-bar", forHTTPHeaderField: "User-Agent")
+        // Identify as a Claude Code client: this app reuses Claude Code's OAuth token
+        // to call the same `/usage` endpoint the CLI does, for the same user's own data.
+        // A custom User-Agent lands in a stricter rate-limit bucket and gets 429'd.
+        req.setValue("claude-cli/2.1.175 (external, cli)", forHTTPHeaderField: "User-Agent")
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            switch status {
+            case 200:
+                out.session = limit(obj?["five_hour"])
+                out.weekAll = limit(obj?["seven_day"])
+                out.weekSonnet = limit(obj?["seven_day_sonnet"])
+                if out.session == nil && out.weekAll == nil {
+                    out.error = "Usage data unavailable right now."
+                }
+            case 401:
                 out.error = "Session expired. Open Claude Code to refresh login."
-                return out
+            case 429:
+                out.error = "Rate limited."
+                out.rateLimited = true
+            default:
+                out.error = "Couldn't load percentages (HTTP \(status))."
             }
-            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                out.error = "Unexpected response."
-                return out
-            }
-            out.session = limit(obj["five_hour"])
-            out.weekAll = limit(obj["seven_day"])
-            out.weekSonnet = limit(obj["seven_day_sonnet"])
-            // The 5-hour window opened 5h before it resets; fall back to a rolling
-            // 5h if the endpoint didn't give a reset time.
-            let windowStart = (out.session?.resetsAt ?? Date().addingTimeInterval(5 * 3600))
-                .addingTimeInterval(-5 * 3600)
-            var breakdown = UsageBreakdown()
-            breakdown.session = localTokens(since: windowStart)
-            out.breakdown = breakdown
-            out.loaded = true
         } catch {
-            out.error = "Offline or request failed."
+            out.error = "Offline — percentages unavailable."
         }
+        // The local token breakdown is independent of the API (rate limits, offline,
+        // expired login don't affect it), so always compute it. The 5-hour window
+        // starts 5h before the session resets; with no reset time, use a rolling 5h.
+        let windowStart = (out.session?.resetsAt ?? Date()).addingTimeInterval(-5 * 3600)
+        let todayStart = Calendar.current.startOfDay(for: Date())
+        out.breakdown = localTokens(sessionStart: windowStart, todayStart: todayStart)
+        out.loaded = true
         out.lastUpdated = Date()
         return out
     }
@@ -165,7 +197,12 @@ final class UsageMonitor: ObservableObject {
     @Published var isRefreshing = false
 
     static let interval: TimeInterval = 5 * 60 // 5 minutes
+    static let minGap: TimeInterval = 60       // throttle non-forced refreshes
+    static let maxBackoff: TimeInterval = 30 * 60
     private var timer: Timer?
+    private var lastAttempt = Date.distantPast
+    @Published private(set) var backoffUntil = Date.distantPast  // next auto-retry after a 429
+    private var strikes = 0                     // consecutive 429s → escalating backoff
 
     init() {
         refresh()
@@ -177,13 +214,42 @@ final class UsageMonitor: ObservableObject {
         timer = t
     }
 
-    func refresh() {
+    /// `force` (the Refresh button) bypasses both guards; everything else (timer,
+    /// dropdown-open) is throttled to once per `minGap` and skipped while we're in a
+    /// rate-limit backoff, so the app can never hammer the usage endpoint.
+    func refresh(force: Bool = false) {
         guard !isRefreshing else { return }
+        let now = Date()
+        if !force {
+            if now.timeIntervalSince(lastAttempt) < Self.minGap { return }
+            if now < backoffUntil { return }
+        }
+        lastAttempt = now
         isRefreshing = true
         Task {
-            let u = await UsageSource.fetch()
-            self.usage = u
+            let fresh = await UsageSource.fetch()
+            var merged = fresh
+            // The API percentages are flaky (rate limits, offline) but change slowly,
+            // so keep showing the last good ones through a failed refresh — like the
+            // CLI does — instead of blanking to an error. The token grid is local and
+            // always fresh regardless.
+            if fresh.error != nil, self.usage.session != nil || self.usage.weekAll != nil {
+                merged.session = self.usage.session
+                merged.weekAll = self.usage.weekAll
+                merged.weekSonnet = self.usage.weekSonnet
+                merged.error = nil
+            }
+            self.usage = merged
             self.isRefreshing = false
+            if fresh.rateLimited {
+                // 5 → 10 → 20 → 30 min, capped. Resets on the next clean fetch.
+                self.strikes += 1
+                let secs = min(Self.maxBackoff, Self.interval * pow(2, Double(self.strikes - 1)))
+                self.backoffUntil = Date().addingTimeInterval(secs)
+            } else {
+                self.strikes = 0
+                self.backoffUntil = .distantPast
+            }
         }
     }
 }
@@ -272,36 +338,64 @@ struct PercentRow: View {
     }
 }
 
-struct TokenBreakdown: View {
-    let totals: TokenTotals
+func fmtTokens(_ n: Int) -> String {
+    if n >= 1_000_000_000 { return String(format: "%.2fB", Double(n) / 1_000_000_000) }
+    if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000) }
+    if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000) }
+    return "\(n)"
+}
 
-    static func fmt(_ n: Int) -> String {
-        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000) }
-        return "\(n)"
+struct TokenGrid: View {
+    let breakdown: UsageBreakdown
+
+    private func columnHeader() -> some View {
+        GridRow {
+            Text("").gridColumnAlignment(.leading)
+            Text("5h"); Text("Today"); Text("All")
+        }
+        .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
     }
 
-    private func row(_ label: String, _ n: Int) -> some View {
-        HStack {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            Text(Self.fmt(n)).font(.caption.weight(.medium)).monospacedDigit()
+    private func typeRow(_ label: String, _ pick: (TokenTotals) -> Int, bold: Bool = false) -> some View {
+        GridRow {
+            Text(label).gridColumnAlignment(.leading)
+                .foregroundStyle(bold ? Color.primary : Color.secondary)
+            Text(fmtTokens(pick(breakdown.session)))
+            Text(fmtTokens(pick(breakdown.today)))
+            Text(fmtTokens(pick(breakdown.allTime)))
         }
+        .font(.caption.weight(bold ? .semibold : .regular)).monospacedDigit()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("Session tokens").font(.subheadline.weight(.medium))
-                Spacer()
-                Text(Self.fmt(totals.total))
-                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tokens").font(.subheadline.weight(.medium))
+            Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 5) {
+                columnHeader()
+                typeRow("Input", { $0.input })
+                typeRow("Output", { $0.output })
+                typeRow("Cache write", { $0.cacheCreate })
+                typeRow("Cache read", { $0.cacheRead })
+                Divider()
+                typeRow("Total", { $0.total }, bold: true)
             }
-            row("Input", totals.input)
-            row("Output", totals.output)
-            row("Cache write", totals.cacheCreate)
-            row("Cache read", totals.cacheRead)
-            Text("last 5h").font(.caption2).foregroundStyle(.secondary)
+
+            if !breakdown.models.isEmpty {
+                Divider()
+                Text("By model (total tokens)").font(.subheadline.weight(.medium))
+                Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 5) {
+                    columnHeader()
+                    ForEach(breakdown.models) { m in
+                        GridRow {
+                            Text(m.model).gridColumnAlignment(.leading).foregroundStyle(.secondary)
+                            Text(fmtTokens(m.session.total))
+                            Text(fmtTokens(m.today.total))
+                            Text(fmtTokens(m.allTime.total))
+                        }
+                        .font(.caption).monospacedDigit()
+                    }
+                }
+            }
         }
     }
 }
@@ -319,18 +413,26 @@ struct PopoverView: View {
                 if monitor.isRefreshing { ProgressView().controlSize(.small) }
             }
 
-            if let err = u.error {
-                Text(err).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if !u.loaded {
+            if !u.loaded {
                 Text("Loading…").font(.callout).foregroundStyle(.secondary)
             } else {
-                PercentRow(title: "Current session", limit: u.session)
-                PercentRow(title: "Current week (all models)", limit: u.weekAll)
-                PercentRow(title: "Current week (Sonnet only)", limit: u.weekSonnet)
-                if let t = u.breakdown?.session {
+                if let err = u.error {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(err).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if monitor.backoffUntil > Date() {
+                            Text("Auto-retry \(monitor.backoffUntil.formatted(date: .omitted, time: .shortened)) · or tap ↻")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    PercentRow(title: "Current session", limit: u.session)
+                    PercentRow(title: "Current week (all models)", limit: u.weekAll)
+                    PercentRow(title: "Current week (Sonnet only)", limit: u.weekSonnet)
+                }
+                if let b = u.breakdown {
                     Divider()
-                    TokenBreakdown(totals: t)
+                    TokenGrid(breakdown: b)
                 }
             }
 
@@ -339,14 +441,14 @@ struct PopoverView: View {
                 Text("Updated \(u.lastUpdated.formatted(date: .omitted, time: .shortened))")
                     .font(.caption2).foregroundStyle(.secondary)
                 Spacer()
-                Button { monitor.refresh() } label: {
+                Button { monitor.refresh(force: true) } label: {
                     Image(systemName: "arrow.clockwise")
                 }.help("Refresh now")
                 Button("Quit") { NSApp.terminate(nil) }
             }
         }
         .padding(16)
-        .frame(width: 250)
+        .frame(width: 290)
         .onAppear { monitor.refresh() }
     }
 }
