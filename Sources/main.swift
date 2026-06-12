@@ -8,10 +8,33 @@ struct Limit {
     var resetsAt: Date?
 }
 
+struct TokenTotals {
+    var input = 0
+    var output = 0
+    var cacheCreate = 0
+    var cacheRead = 0
+    var total: Int { input + output + cacheCreate + cacheRead }
+
+    mutating func add(_ usage: [String: Any]) {
+        func n(_ k: String) -> Int { (usage[k] as? Int) ?? Int((usage[k] as? Double) ?? 0) }
+        input       += n("input_tokens")
+        output      += n("output_tokens")
+        cacheCreate += n("cache_creation_input_tokens")
+        cacheRead   += n("cache_read_input_tokens")
+    }
+}
+
+struct UsageBreakdown {
+    var session = TokenTotals()  // current 5-hour window
+    var today   = TokenTotals()  // since local midnight
+    var allTime = TokenTotals()  // every logged message
+}
+
 struct Usage {
-    var session: Limit?       // five_hour      → "Current session"
-    var weekAll: Limit?       // seven_day      → "Current week (all models)"
-    var weekSonnet: Limit?    // seven_day_sonnet → "Current week (Sonnet only)"
+    var session: Limit?              // five_hour      → "Current session"
+    var weekAll: Limit?              // seven_day      → "Current week (all models)"
+    var weekSonnet: Limit?           // seven_day_sonnet → "Current week (Sonnet only)"
+    var breakdown: UsageBreakdown?   // local-log token totals: 5h / today / all-time
     var lastUpdated = Date()
     var error: String?
     var loaded = false
@@ -56,6 +79,44 @@ enum UsageSource {
         return Limit(utilization: u, resetsAt: parseDate(d["resets_at"] as? String))
     }
 
+    /// Sum token usage from local Claude Code logs (`~/.claude/projects/**/*.jsonl`)
+    /// for entries at/after `windowStart`. Each assistant turn logs a `message.usage`
+    /// block; retries/streaming write duplicate lines for the same `requestId`, so we
+    /// dedupe on it (≈half the lines are dupes). Files untouched since the window
+    /// opened are skipped by modification date — cheap on every refresh.
+    static func localTokens(since windowStart: Date) -> TokenTotals {
+        var totals = TokenTotals()
+        var seen = Set<String>()
+        let fm = FileManager.default
+        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return totals }
+        for dir in dirs {
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            for file in files where file.pathExtension == "jsonl" {
+                if let mod = try? file.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate, mod < windowStart { continue }
+                guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                text.enumerateLines { line, _ in
+                    guard let data = line.data(using: .utf8),
+                          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let msg = o["message"] as? [String: Any],
+                          let usage = msg["usage"] as? [String: Any],
+                          let ts = parseDate(o["timestamp"] as? String), ts >= windowStart
+                    else { return }
+                    let key = (o["requestId"] as? String) ?? (o["uuid"] as? String) ?? line
+                    if !seen.insert(key).inserted { return }
+                    func n(_ k: String) -> Int { (usage[k] as? Int) ?? Int((usage[k] as? Double) ?? 0) }
+                    totals.input       += n("input_tokens")
+                    totals.output      += n("output_tokens")
+                    totals.cacheCreate += n("cache_creation_input_tokens")
+                    totals.cacheRead   += n("cache_read_input_tokens")
+                }
+            }
+        }
+        return totals
+    }
+
     static func fetch() async -> Usage {
         var out = Usage()
         guard let token = accessToken() else {
@@ -80,6 +141,13 @@ enum UsageSource {
             out.session = limit(obj["five_hour"])
             out.weekAll = limit(obj["seven_day"])
             out.weekSonnet = limit(obj["seven_day_sonnet"])
+            // The 5-hour window opened 5h before it resets; fall back to a rolling
+            // 5h if the endpoint didn't give a reset time.
+            let windowStart = (out.session?.resetsAt ?? Date().addingTimeInterval(5 * 3600))
+                .addingTimeInterval(-5 * 3600)
+            var breakdown = UsageBreakdown()
+            breakdown.session = localTokens(since: windowStart)
+            out.breakdown = breakdown
             out.loaded = true
         } catch {
             out.error = "Offline or request failed."
@@ -204,6 +272,40 @@ struct PercentRow: View {
     }
 }
 
+struct TokenBreakdown: View {
+    let totals: TokenTotals
+
+    static func fmt(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000) }
+        if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000) }
+        return "\(n)"
+    }
+
+    private func row(_ label: String, _ n: Int) -> some View {
+        HStack {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Text(Self.fmt(n)).font(.caption.weight(.medium)).monospacedDigit()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Session tokens").font(.subheadline.weight(.medium))
+                Spacer()
+                Text(Self.fmt(totals.total))
+                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+            }
+            row("Input", totals.input)
+            row("Output", totals.output)
+            row("Cache write", totals.cacheCreate)
+            row("Cache read", totals.cacheRead)
+            Text("last 5h").font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct PopoverView: View {
     @ObservedObject var monitor: UsageMonitor
 
@@ -226,6 +328,10 @@ struct PopoverView: View {
                 PercentRow(title: "Current session", limit: u.session)
                 PercentRow(title: "Current week (all models)", limit: u.weekAll)
                 PercentRow(title: "Current week (Sonnet only)", limit: u.weekSonnet)
+                if let t = u.breakdown?.session {
+                    Divider()
+                    TokenBreakdown(totals: t)
+                }
             }
 
             Divider()
