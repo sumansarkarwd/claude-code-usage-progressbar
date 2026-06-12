@@ -52,7 +52,7 @@ Minimal by request: **percentages only** — no token counts, no budget field.
 - Menu bar: ring (Core-Graphics `NSImage`) filled to the **session** % + the number.
 - Dropdown (`.menuBarExtraStyle(.window)`): three labeled progress bars (session,
   week all, week Sonnet) each with % and a small "resets …" line, plus Refresh/Quit.
-- Ring/bar color: green <50, yellow <75, orange <90, red ≥90.
+- Ring/bar color: green <50, yellow <70, orange <90, red ≥90.
 
 ## Architecture (all in `Sources/main.swift`)
 

@@ -125,7 +125,7 @@ final class UsageMonitor: ObservableObject {
 func ringColor(_ pct: Double) -> Color {
     switch pct {
     case ..<50: return .green
-    case ..<75: return .yellow
+    case ..<70: return .yellow
     case ..<90: return .orange
     default: return .red
     }
